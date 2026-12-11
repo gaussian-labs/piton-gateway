@@ -1,6 +1,6 @@
 # Binaries
-piton
-piton.exe
+/piton
+/piton.exe
 *.exe
 
 # Local runtime artifacts & secrets
