@@ -1,0 +1,19 @@
+# Binaries
+piton
+piton.exe
+*.exe
+
+# Local runtime artifacts & secrets
+piton.yaml
+piton-audit.jsonl
+*.jsonl
+*.key
+*.pem
+.env
+.env.*
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

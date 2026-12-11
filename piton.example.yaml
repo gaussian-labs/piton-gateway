@@ -1,0 +1,35 @@
+# Piton v0.1 — Runtime AI FinOps, Doom-Loop Circuit Breaker & Secretless Gateway
+# Generate a virtual key + SHA-256 hash with: piton keygen
+
+server:
+  listen: "127.0.0.1:4040"
+  mode: "shadow" # Switch to "enforce" after validating in shadow mode
+  max_concurrent_streams: 512
+  max_inspect_body_bytes: 2097152 # 2 MB
+  max_tracked_runs: 10000
+  run_idle_ttl_seconds: 3600
+
+upstreams:
+  openai:
+    base_url: "https://api.openai.com/v1"
+    api_key_env: "OPENAI_API_KEY"
+    inject_stream_options: true
+  anthropic:
+    base_url: "https://api.anthropic.com"
+    api_key_env: "ANTHROPIC_API_KEY"
+
+virtual_keys:
+  - id: "dev-agent-1"
+    # Replace with output of `piton keygen`
+    key_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    mode: "enforce"
+    daily_budget_usd: 50.00
+    default_run_budget_usd: 2.00
+    max_steps_per_run: 40
+    loop_warn_at: 2
+    loop_block_at: 3
+    loop_stop_at: 5
+
+audit:
+  jsonl_path: "./piton-audit.jsonl"
+  webhook_url: "" # Optional Slack/alert webhook URL
