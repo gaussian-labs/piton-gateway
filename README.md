@@ -4,9 +4,9 @@ A 7.6 MB single-binary Go proxy for production AI agents. One external dependenc
 
 Point `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` at Piton and it does four things:
 
-1. **Stops runaway tool loops before you pay for turn 4.** Tracks canonicalized tool-call fingerprints per `X-Piton-Run-Id` (stripping volatile fields like `timestamp`, `uuid`, and `request_id`). Warns on repeat 2, returns `HTTP 429` (`piton_loop_detected`) on repeat 3, hard-stops the run on repeat 5.
-2. **Enforces per-run and per-day spend caps in integer microUSD.** Exact `int64` accounting for OpenAI cached input tokens, Anthropic 5m/1h cache writes, and cumulative `message_delta` outputs. If a client disconnects mid-stream, Piton commits an estimated delta-text cost (`final: false`) instead of logging `$0`.
-3. **Keeps raw API keys out of agent environments.** Agents only hold a `ptn_*` virtual key (passed via `Authorization: Bearer` or `x-api-key`). Piton strips inbound auth headers and injects the real upstream key on egress.
+1. **Stops runaway tool loops before you pay for turn 4.** Tracks canonicalized tool-call fingerprints (plus prompt-retry fallbacks) per `X-Piton-Run-Id` (or key-scoped default bucket if omitted). Warns on repeat 2, returns `HTTP 429` (`piton_loop_detected`) on repeat 3, hard-stops the run on repeat 5.
+2. **Enforces per-run and per-day spend caps in integer microUSD.** Atomic pre-flight budget reservation prevents concurrent TOCTOU overspend, with exact `int64` accounting for OpenAI cached input tokens, Anthropic 5m/1h cache writes, and cumulative `message_delta` outputs. If a client disconnects mid-stream, Piton commits an estimated delta-text cost (`final: false`) instead of logging `$0`.
+3. **Keeps raw API keys out of agent environments.** Agents only hold a `ptn_*` virtual key (passed via `Authorization: Bearer` or `x-api-key`). Piton strips inbound auth headers, disables 3xx redirects so `x-api-key` can never leak, and injects the real upstream key on egress.
 4. **Passes provider payloads through untouched.** No cross-provider schema translation, no gateway-side retry storms. `cache_control`, `store: false`, `prompt_cache_key`, `anthropic-beta`, mid-conversation `role: "system"`, and vLLM fields pass straight through.
 
 ## Why build another gateway?
@@ -15,10 +15,10 @@ Most teams rip out Python LLM gateways for the same handful of reasons: 100+ MB 
 
 Piton takes the opposite design:
 - **Single compiled Go binary** (`~7.6 MB`), distroless container ready.
-- **Native pass-through only** (`POST /openai/v1/chat/completions`, `POST /anthropic/v1/messages`). Every other route returns `404` so a compromised agent can't hit `/v1/files` or `/v1/batches`.
-- **Decoupled bounded SSE streaming.** Flushes upstream chunks directly with `X-Accel-Buffering: no`, strips `Accept-Encoding` on inspected routes so Go handles transport compression cleanly, and drains oversized (`>64 KB`) SSE lines without interrupting the client stream.
+- **Native pass-through only** (`POST /openai/v1/chat/completions`, `POST /v1/chat/completions`, `POST /anthropic/v1/messages`, `POST /v1/messages`, plus authenticated `GET /metrics`). Every other route returns `404` so a compromised agent can't hit `/v1/files` or `/v1/batches`.
+- **Non-blocking bounded SSE streaming.** Flushes upstream chunks directly with `X-Accel-Buffering: no`, strips `Accept-Encoding` on inspected routes so Go handles transport compression cleanly, and drains oversized (`>64 KB`) SSE lines without blocking the client stream.
 - **Shadow mode first.** Run `mode: shadow` to see what Piton *would* block via `X-Piton-Shadow-Would-Block` headers and logs before turning on `mode: enforce`.
-- **Verifiable zero data retention.** The async JSONL audit log records metadata only (spend, tokens, model, loop state, status). Prompt and completion text never touch disk, and error snippets scrub `Bearer`, `sk-*`, `ptn_*`, and 520+ char stateless GitHub `ghs_*` tokens.
+- **Verifiable zero data retention.** The async JSONL audit log records metadata only (spend, tokens, model, loop state, status). Prompt and completion text never touch disk, non-2xx upstream errors log structured `error.type`/`error.code` only (never prompt-echoing `error.message`), and `ScrubSecrets` redacts `Bearer`, `Basic`, `sk-*`, `ptn_*`, `AIza*`, `AKIA*`, JWTs, and 520+ char stateless GitHub `ghs_*` tokens.
 
 ## Quick start (zero-config local mode)
 
