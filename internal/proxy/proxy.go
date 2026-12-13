@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -50,8 +51,13 @@ func NewServer(cfg *config.Config, auditor *audit.Logger) *Server {
 		budgets: budget.NewTracker(cfg.Server.MaxTrackedRuns, time.Duration(cfg.Server.RunIdleTTLSeconds)*time.Second),
 		loops:   loop.NewDetector(cfg.Server.MaxTrackedRuns, time.Duration(cfg.Server.RunIdleTTLSeconds)*time.Second),
 		audit:   auditor,
-		client:  &http.Client{Transport: tr},
-		sem:     make(chan struct{}, cfg.Server.MaxConcurrentStreams),
+		client: &http.Client{
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		sem: make(chan struct{}, cfg.Server.MaxConcurrentStreams),
 	}
 }
 
@@ -62,12 +68,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/openai/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		s.handleLLM(w, r, ProviderOpenAI)
 	})
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		s.handleLLM(w, r, ProviderOpenAI)
+	})
 	mux.HandleFunc("/anthropic/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		s.handleLLM(w, r, ProviderAnthropic)
+	})
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		s.handleLLM(w, r, ProviderAnthropic)
 	})
 	// Strict allowlist: any other path returns 404.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeJSONError(w, http.StatusNotFound, "piton_route_not_allowed", "route not allowed by piton v0.1 allowlist")
+		writeJSONError(w, http.StatusNotFound, "piton_route_not_allowed", "route not allowed by piton allowlist")
 	})
 	return mux
 }
@@ -79,6 +91,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.auth.Authenticate(r); !ok {
+		writeJSONError(w, http.StatusUnauthorized, "piton_unauthorized", "authentication required for /metrics")
+		return
+	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	s.audit.WritePrometheus(w)
 }
@@ -122,12 +138,13 @@ func (s *Server) handleLLM(w http.ResponseWriter, r *http.Request, provider stri
 	mode := vk.Mode
 
 	// Bounded request body read for inspection (up to MaxInspectBodyBytes).
-	// Bodies larger than MaxInspectBodyBytes pass through raw without buffering.
+	// Gzipped bodies are decompressed within the same bound so compression cannot bypass inspection.
 	var bodyReader io.Reader
 	var inspectBytes []byte
 	var reqModel string
 	var isStream bool
 	var approxInputBytes int64
+	var decompressedGzip bool
 	contentEnc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
 
 	if contentEnc == "" || contentEnc == "identity" {
@@ -154,13 +171,53 @@ func (s *Server) handleLLM(w http.ResponseWriter, r *http.Request, provider stri
 			}
 			bodyReader = io.MultiReader(bytes.NewReader(buf), r.Body)
 		}
+	} else if contentEnc == "gzip" {
+		gz, err := gzip.NewReader(io.LimitReader(r.Body, s.cfg.Server.MaxInspectBodyBytes+1))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "piton_invalid_gzip", "invalid gzip request body")
+			return
+		}
+		limit := s.cfg.Server.MaxInspectBodyBytes
+		buf, err := io.ReadAll(io.LimitReader(gz, limit+1))
+		_ = gz.Close()
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "piton_invalid_gzip", "failed decompressing gzip request body")
+			return
+		}
+		if int64(len(buf)) > limit {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "piton_gzip_too_large", "decompressed request exceeds max_inspect_body_bytes")
+			return
+		}
+		decompressedGzip = true
+		inspectBytes = buf
+		approxInputBytes = int64(len(buf))
+		reqModel, isStream = extractReqMeta(inspectBytes)
+		if provider == ProviderOpenAI && isStream && upstreamCfg.InjectStreamOptions != nil && *upstreamCfg.InjectStreamOptions {
+			inspectBytes = maybeInjectOpenAIStreamOptions(inspectBytes)
+		}
+		bodyReader = bytes.NewReader(inspectBytes)
 	} else {
+		if mode == config.ModeEnforce {
+			writeJSONError(w, http.StatusUnsupportedMediaType, "piton_unsupported_encoding", "unsupported Content-Encoding in enforce mode")
+			return
+		}
 		approxInputBytes = r.ContentLength
 		bodyReader = r.Body
 	}
 
-	// Pre-flight checks: Budget + Inbound Doom-Loop Fingerprinter
-	budgetRes := s.budgets.Check(vk, runID)
+	// Pre-flight checks: Atomic Budget Reservation (anti-TOCTOU) + Inbound Doom-Loop Fingerprinter
+	estInputTokens := approxInputBytes / 4
+	if estInputTokens < 1 && approxInputBytes > 0 {
+		estInputTokens = 1
+	}
+	estCostMicro := budget.CalculateCostMicroUSD(s.cfg.ResolveModelPrice(reqModel), budget.Usage{InputTokens: estInputTokens})
+	budgetRes, settleBudget := s.budgets.Reserve(vk, runID, estCostMicro)
+	var settled bool
+	defer func() {
+		if !settled {
+			settleBudget(0)
+		}
+	}()
 	loopVerdict := s.loops.InspectRequest(vk, provider, runID, inspectBytes)
 
 	blockedReason := ""
@@ -216,11 +273,14 @@ func (s *Server) handleLLM(w http.ResponseWriter, r *http.Request, provider stri
 		return
 	}
 
-	// Copy headers faithfully, then strip inbound auth & Accept-Encoding (Go gzip SSE trap!).
-	copyHeaders(upReq.Header, r.Header)
+	// Copy strictly allowlisted safe LLM API headers; strip auth, cookies, internal headers, and Accept-Encoding.
+	copyAllowedRequestHeaders(upReq.Header, r.Header)
 	auth.StripInboundAuth(upReq.Header)
 	upReq.Header.Del("Accept-Encoding")
 	upReq.Header.Del("Host")
+	if decompressedGzip {
+		upReq.Header.Del("Content-Encoding")
+	}
 	if len(inspectBytes) > 0 {
 		upReq.ContentLength = int64(len(inspectBytes))
 		upReq.Header.Del("Content-Length")
@@ -266,11 +326,12 @@ func (s *Server) handleLLM(w http.ResponseWriter, r *http.Request, provider stri
 	respCT := strings.ToLower(resp.Header.Get("Content-Type"))
 	respIsSSE := strings.Contains(respCT, "text/event-stream")
 
+	settled = true
 	if respIsSSE {
-		s.proxySSE(w, r, resp, provider, vk, runID, agentID, mode, reqModel, approxInputBytes, loopVerdict.State, blockedReason, overheadMS)
+		s.proxySSE(w, r, resp, provider, vk, runID, agentID, mode, reqModel, approxInputBytes, loopVerdict.State, blockedReason, overheadMS, settleBudget)
 		return
 	}
-	s.proxyNonStreaming(w, r, resp, provider, vk, runID, agentID, mode, reqModel, loopVerdict.State, blockedReason, overheadMS)
+	s.proxyNonStreaming(w, r, resp, provider, vk, runID, agentID, mode, reqModel, approxInputBytes, loopVerdict.State, blockedReason, overheadMS, settleBudget)
 }
 
 func (s *Server) proxySSE(
@@ -283,6 +344,7 @@ func (s *Server) proxySSE(
 	approxInputBytes int64,
 	loopState, shadowReason string,
 	overheadMS int64,
+	settleBudget func(int64),
 ) {
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -294,8 +356,18 @@ func (s *Server) proxySSE(
 		flusher.Flush()
 	}
 
-	// Decoupled bounded SSE tee: parser never blocks or fails client stream.
+	// Truly non-blocking bounded SSE tee: parser never blocks or slows client stream.
 	pr, pw := io.Pipe()
+	teeCh := make(chan []byte, 64)
+	go func() {
+		defer pw.Close()
+		for chunk := range teeCh {
+			if _, err := pw.Write(chunk); err != nil {
+				return
+			}
+		}
+	}()
+
 	type parseResult struct {
 		usage          budget.Usage
 		model          string
@@ -305,6 +377,7 @@ func (s *Server) proxySSE(
 	resCh := make(chan parseResult, 1)
 	go func() {
 		u, model, gotFinal, deltaBytes := parseSSEUsage(pr, provider)
+		_ = pr.Close()
 		resCh <- parseResult{
 			usage:          u,
 			model:          model,
@@ -323,8 +396,13 @@ func (s *Server) proxySSE(
 			if canFlush {
 				flusher.Flush()
 			}
-			// Best-effort tee to parser; if parser closed, ignore.
-			_, _ = pw.Write(chunk)
+			// Non-blocking send to parser goroutine.
+			cp := make([]byte, n)
+			copy(cp, chunk)
+			select {
+			case teeCh <- cp:
+			default:
+			}
 			if writeErr != nil {
 				clientAborted = true
 				break
@@ -337,7 +415,7 @@ func (s *Server) proxySSE(
 			break
 		}
 	}
-	_ = pw.Close()
+	close(teeCh)
 	parsed := <-resCh
 
 	model := parsed.model
@@ -365,8 +443,8 @@ func (s *Server) proxySSE(
 	var costMicro int64
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		costMicro = budget.CalculateCostMicroUSD(price, usage)
-		s.budgets.Record(vk.ID, runID, costMicro)
 	}
+	settleBudget(costMicro)
 
 	s.audit.Emit(audit.Event{
 		Provider:     provider,
@@ -396,13 +474,16 @@ func (s *Server) proxyNonStreaming(
 	provider string,
 	vk *config.VirtualKeyConfig,
 	runID, agentID, mode, reqModel string,
+	approxInputBytes int64,
 	loopState, shadowReason string,
 	overheadMS int64,
+	settleBudget func(int64),
 ) {
 	// Cap non-streaming JSON inspection to 8 MB to prevent OOM.
 	const maxNonStreamInspect = 8 * 1024 * 1024
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxNonStreamInspect+1))
 	if err != nil {
+		settleBudget(0)
 		writeJSONError(w, http.StatusBadGateway, "piton_upstream_read_error", "failed reading upstream response")
 		return
 	}
@@ -411,13 +492,13 @@ func (s *Server) proxyNonStreaming(
 	model := reqModel
 	var costMicro int64
 	var errSnippet string
+	final := resp.StatusCode >= 200 && resp.StatusCode < 300
 
 	if int64(len(body)) <= maxNonStreamInspect {
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			usage, model = parseNonStreamUsage(body, provider, reqModel)
 			price := s.cfg.ResolveModelPrice(model)
 			costMicro = budget.CalculateCostMicroUSD(price, usage)
-			s.budgets.Record(vk.ID, runID, costMicro)
 
 			w.Header().Set("X-Piton-Cost-Usd", config.FormatMicroUSD(costMicro))
 			totalIn := usage.InputTokens + usage.CachedInputTokens
@@ -426,17 +507,28 @@ func (s *Server) proxyNonStreaming(
 				w.Header().Set("X-Piton-Cache-Hit-Ratio", fmt.Sprintf("%.4f", ratio))
 			}
 		} else {
-			errSnippet = string(body)
+			errSnippet = audit.ExtractSafeErrorCode(body, resp.StatusCode)
 		}
 	}
 
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Del("Content-Length")
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(body)
+	written, _ := w.Write(body)
+	var totalOutBytes = int64(written)
 	if int64(len(body)) > maxNonStreamInspect {
-		_, _ = io.Copy(w, resp.Body)
+		copied, _ := io.Copy(w, resp.Body)
+		totalOutBytes += copied
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			final = false
+			if approxInputBytes > 0 {
+				usage.InputTokens = approxInputBytes / 4
+			}
+			usage.OutputTokens = totalOutBytes / 4
+			costMicro = budget.CalculateCostMicroUSD(s.cfg.ResolveModelPrice(model), usage)
+		}
 	}
+	settleBudget(costMicro)
 
 	s.audit.Emit(audit.Event{
 		Provider:     provider,
@@ -448,7 +540,7 @@ func (s *Server) proxyNonStreaming(
 		Model:        model,
 		Status:       resp.StatusCode,
 		Stream:       false,
-		Final:        resp.StatusCode >= 200 && resp.StatusCode < 300,
+		Final:        final,
 		CostMicroUSD: costMicro,
 		InputTokens:  usage.InputTokens,
 		CachedTokens: usage.CachedInputTokens,
@@ -667,7 +759,11 @@ func parseNonStreamUsage(body []byte, provider, fallbackModel string) (budget.Us
 }
 
 func extractRunID(r *http.Request) string {
+	const maxRunIDLen = 128
 	if id := strings.TrimSpace(r.Header.Get("X-Piton-Run-Id")); id != "" {
+		if len(id) > maxRunIDLen {
+			return id[:maxRunIDLen]
+		}
 		return id
 	}
 	// W3C traceparent fallback: "00-<trace-id>-<span-id>-<flags>"
@@ -677,7 +773,7 @@ func extractRunID(r *http.Request) string {
 			return parts[1]
 		}
 	}
-	return ""
+	return "__default__"
 }
 
 func extractReqMeta(body []byte) (model string, stream bool) {
@@ -689,15 +785,27 @@ func extractReqMeta(body []byte) (model string, stream bool) {
 	return meta.Model, meta.Stream
 }
 
-// maybeInjectOpenAIStreamOptions adds stream_options.include_usage=true only if absent,
-// preserving all other top-level JSON fields byte-for-byte via json.RawMessage.
+// maybeInjectOpenAIStreamOptions enforces stream_options.include_usage=true
+// (even if the client sent include_usage: false), preserving all other top-level JSON fields.
 func maybeInjectOpenAIStreamOptions(body []byte) []byte {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(body, &top); err != nil {
 		return body
 	}
-	if _, exists := top["stream_options"]; exists {
-		return body
+	if rawOpts, exists := top["stream_options"]; exists {
+		var opts map[string]any
+		if err := json.Unmarshal(rawOpts, &opts); err == nil && opts != nil {
+			if inc, ok := opts["include_usage"].(bool); ok && inc {
+				return body
+			}
+			opts["include_usage"] = true
+			if b, err := json.Marshal(opts); err == nil {
+				top["stream_options"] = b
+				if out, err := json.Marshal(top); err == nil {
+					return out
+				}
+			}
+		}
 	}
 	top["stream_options"] = json.RawMessage(`{"include_usage":true}`)
 	out, err := json.Marshal(top)
@@ -707,8 +815,22 @@ func maybeInjectOpenAIStreamOptions(body []byte) []byte {
 	return out
 }
 
-func copyHeaders(dst, src http.Header) {
+var allowedUpstreamHeaders = map[string]bool{
+	"content-type":      true,
+	"accept":            true,
+	"user-agent":        true,
+	"anthropic-version": true,
+	"anthropic-beta":    true,
+	"openai-beta":       true,
+	"idempotency-key":   true,
+	"x-request-id":      true,
+}
+
+func copyAllowedRequestHeaders(dst, src http.Header) {
 	for k, vals := range src {
+		if !allowedUpstreamHeaders[strings.ToLower(k)] {
+			continue
+		}
 		for _, v := range vals {
 			dst.Add(k, v)
 		}

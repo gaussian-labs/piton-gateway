@@ -41,9 +41,14 @@ func CalculateCostMicroUSD(price config.ModelPrice, u Usage) int64 {
 }
 
 type runEntry struct {
-	runKey     string
+	runID      string
 	spendMicro int64
 	lastSeen   time.Time
+}
+
+type keyRunLRU struct {
+	lruList *list.List
+	runs    map[string]*list.Element
 }
 
 type dailyBucket struct {
@@ -52,13 +57,12 @@ type dailyBucket struct {
 }
 
 type Tracker struct {
-	mu       sync.Mutex
-	maxRuns  int
-	idleTTL  time.Duration
-	lruList  *list.List
-	runs     map[string]*list.Element
-	daily    map[string]*dailyBucket
-	nowFunc  func() time.Time
+	mu            sync.Mutex
+	maxRunsPerKey int
+	idleTTL       time.Duration
+	keyRuns       map[string]*keyRunLRU
+	daily         map[string]*dailyBucket
+	nowFunc       func() time.Time
 }
 
 func NewTracker(maxRuns int, idleTTL time.Duration) *Tracker {
@@ -69,12 +73,11 @@ func NewTracker(maxRuns int, idleTTL time.Duration) *Tracker {
 		idleTTL = time.Hour
 	}
 	return &Tracker{
-		maxRuns: maxRuns,
-		idleTTL: idleTTL,
-		lruList: list.New(),
-		runs:    make(map[string]*list.Element),
-		daily:   make(map[string]*dailyBucket),
-		nowFunc: time.Now,
+		maxRunsPerKey: maxRuns,
+		idleTTL:       idleTTL,
+		keyRuns:       make(map[string]*keyRunLRU),
+		daily:         make(map[string]*dailyBucket),
+		nowFunc:       time.Now,
 	}
 }
 
@@ -86,33 +89,107 @@ type CheckResult struct {
 	RemainingMicroUSD  int64 // min remaining across active limits (-1 if unlimited)
 }
 
+func (t *Tracker) getOrCreateKeyLRULocked(keyID string) *keyRunLRU {
+	kl, ok := t.keyRuns[keyID]
+	if !ok {
+		kl = &keyRunLRU{
+			lruList: list.New(),
+			runs:    make(map[string]*list.Element),
+		}
+		t.keyRuns[keyID] = kl
+	}
+	return kl
+}
+
+func (t *Tracker) getRunSpendLocked(keyID, runID string, now time.Time) int64 {
+	if runID == "" {
+		return 0
+	}
+	kl, ok := t.keyRuns[keyID]
+	if !ok {
+		return 0
+	}
+	el, ok := kl.runs[runID]
+	if !ok {
+		return 0
+	}
+	ent := el.Value.(*runEntry)
+	if now.Sub(ent.lastSeen) > t.idleTTL {
+		kl.lruList.Remove(el)
+		delete(kl.runs, runID)
+		return 0
+	}
+	ent.lastSeen = now
+	kl.lruList.MoveToFront(el)
+	return ent.spendMicro
+}
+
+func (t *Tracker) addSpendLocked(keyID, runID string, deltaMicro int64, now time.Time) {
+	if deltaMicro == 0 {
+		return
+	}
+	day := now.Format("2006-01-02")
+	b, ok := t.daily[keyID]
+	if !ok || b.dayUTC != day {
+		b = &dailyBucket{dayUTC: day}
+		t.daily[keyID] = b
+	}
+	b.spendMicro += deltaMicro
+	if b.spendMicro < 0 {
+		b.spendMicro = 0
+	}
+
+	if runID == "" {
+		return
+	}
+	kl := t.getOrCreateKeyLRULocked(keyID)
+	if el, ok := kl.runs[runID]; ok {
+		ent := el.Value.(*runEntry)
+		if now.Sub(ent.lastSeen) > t.idleTTL {
+			ent.spendMicro = 0
+		}
+		ent.spendMicro += deltaMicro
+		if ent.spendMicro < 0 {
+			ent.spendMicro = 0
+		}
+		ent.lastSeen = now
+		kl.lruList.MoveToFront(el)
+		return
+	}
+	if deltaMicro < 0 {
+		deltaMicro = 0
+	}
+	ent := &runEntry{
+		runID:      runID,
+		spendMicro: deltaMicro,
+		lastSeen:   now,
+	}
+	el := kl.lruList.PushFront(ent)
+	kl.runs[runID] = el
+	for kl.lruList.Len() > t.maxRunsPerKey {
+		back := kl.lruList.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*runEntry)
+		kl.lruList.Remove(back)
+		delete(kl.runs, old.runID)
+	}
+}
+
 func (t *Tracker) Check(vk *config.VirtualKeyConfig, runID string) CheckResult {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.checkLocked(vk, runID, t.nowFunc().UTC(), 0)
+}
 
-	now := t.nowFunc().UTC()
+func (t *Tracker) checkLocked(vk *config.VirtualKeyConfig, runID string, now time.Time, estMicro int64) CheckResult {
 	day := now.Format("2006-01-02")
-
 	var dailySpend int64
 	if b, ok := t.daily[vk.ID]; ok && b.dayUTC == day {
 		dailySpend = b.spendMicro
 	}
-
-	var runSpend int64
-	if runID != "" {
-		rk := vk.ID + ":" + runID
-		if el, ok := t.runs[rk]; ok {
-			ent := el.Value.(*runEntry)
-			if now.Sub(ent.lastSeen) > t.idleTTL {
-				t.lruList.Remove(el)
-				delete(t.runs, rk)
-			} else {
-				ent.lastSeen = now
-				t.lruList.MoveToFront(el)
-				runSpend = ent.spendMicro
-			}
-		}
-	}
+	runSpend := t.getRunSpendLocked(vk.ID, runID, now)
 
 	remaining := int64(-1)
 	if vk.DailyBudgetMicroUSD > 0 {
@@ -132,22 +209,22 @@ func (t *Tracker) Check(vk *config.VirtualKeyConfig, runID string) CheckResult {
 		}
 	}
 
-	if vk.DailyBudgetMicroUSD > 0 && dailySpend >= vk.DailyBudgetMicroUSD {
+	if vk.DailyBudgetMicroUSD > 0 && (dailySpend >= vk.DailyBudgetMicroUSD || (estMicro > 0 && dailySpend+estMicro > vk.DailyBudgetMicroUSD)) {
 		return CheckResult{
 			Allowed:            false,
 			Reason:             "daily_budget_exceeded",
 			RunSpendMicroUSD:   runSpend,
 			DailySpendMicroUSD: dailySpend,
-			RemainingMicroUSD:  0,
+			RemainingMicroUSD:  remaining,
 		}
 	}
-	if runID != "" && vk.DefaultRunBudgetMicroUSD > 0 && runSpend >= vk.DefaultRunBudgetMicroUSD {
+	if runID != "" && vk.DefaultRunBudgetMicroUSD > 0 && (runSpend >= vk.DefaultRunBudgetMicroUSD || (estMicro > 0 && runSpend+estMicro > vk.DefaultRunBudgetMicroUSD)) {
 		return CheckResult{
 			Allowed:            false,
 			Reason:             "run_budget_exceeded",
 			RunSpendMicroUSD:   runSpend,
 			DailySpendMicroUSD: dailySpend,
-			RemainingMicroUSD:  0,
+			RemainingMicroUSD:  remaining,
 		}
 	}
 
@@ -159,55 +236,48 @@ func (t *Tracker) Check(vk *config.VirtualKeyConfig, runID string) CheckResult {
 	}
 }
 
+// Reserve atomically checks budgets including estMicroUSD and reserves estMicroUSD
+// pre-flight to eliminate concurrent TOCTOU overspend. Returns a settle callback
+// that adjusts the delta (actualMicroUSD - estMicroUSD) once the response completes.
+func (t *Tracker) Reserve(vk *config.VirtualKeyConfig, runID string, estMicroUSD int64) (CheckResult, func(actualMicroUSD int64)) {
+	if estMicroUSD < 0 {
+		estMicroUSD = 0
+	}
+	t.mu.Lock()
+	now := t.nowFunc().UTC()
+	res := t.checkLocked(vk, runID, now, estMicroUSD)
+	if !res.Allowed {
+		t.mu.Unlock()
+		return res, func(int64) {}
+	}
+	if estMicroUSD > 0 {
+		t.addSpendLocked(vk.ID, runID, estMicroUSD, now)
+	}
+	t.mu.Unlock()
+
+	var once sync.Once
+	settle := func(actualMicroUSD int64) {
+		once.Do(func() {
+			if actualMicroUSD < 0 {
+				actualMicroUSD = 0
+			}
+			delta := actualMicroUSD - estMicroUSD
+			if delta == 0 {
+				return
+			}
+			t.mu.Lock()
+			t.addSpendLocked(vk.ID, runID, delta, t.nowFunc().UTC())
+			t.mu.Unlock()
+		})
+	}
+	return res, settle
+}
+
 func (t *Tracker) Record(keyID, runID string, costMicroUSD int64) {
 	if costMicroUSD <= 0 {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
-	now := t.nowFunc().UTC()
-	day := now.Format("2006-01-02")
-
-	b, ok := t.daily[keyID]
-	if !ok || b.dayUTC != day {
-		b = &dailyBucket{dayUTC: day}
-		t.daily[keyID] = b
-	}
-	b.spendMicro += costMicroUSD
-
-	if runID != "" {
-		rk := keyID + ":" + runID
-		if el, ok := t.runs[rk]; ok {
-			ent := el.Value.(*runEntry)
-			if now.Sub(ent.lastSeen) > t.idleTTL {
-				ent.spendMicro = costMicroUSD
-			} else {
-				ent.spendMicro += costMicroUSD
-			}
-			ent.lastSeen = now
-			t.lruList.MoveToFront(el)
-		} else {
-			ent := &runEntry{
-				runKey:     rk,
-				spendMicro: costMicroUSD,
-				lastSeen:   now,
-			}
-			el := t.lruList.PushFront(ent)
-			t.runs[rk] = el
-			t.evictLocked()
-		}
-	}
-}
-
-func (t *Tracker) evictLocked() {
-	for t.lruList.Len() > t.maxRuns {
-		back := t.lruList.Back()
-		if back == nil {
-			break
-		}
-		ent := back.Value.(*runEntry)
-		t.lruList.Remove(back)
-		delete(t.runs, ent.runKey)
-	}
+	t.addSpendLocked(keyID, runID, costMicroUSD, t.nowFunc().UTC())
 }

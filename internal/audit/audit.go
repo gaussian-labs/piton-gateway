@@ -44,7 +44,12 @@ var (
 	reSK     = regexp.MustCompile(`sk-(?:ant-)?[A-Za-z0-9_\-]{16,}`)
 	rePTN    = regexp.MustCompile(`ptn_(?:local_)?[A-Za-z0-9_\-]{16,}`)
 	// Handles both legacy 40-char and Oct 2026 520+ char stateless GitHub ghs_* tokens.
-	reGH = regexp.MustCompile(`gh[pousr]_[A-Za-z0-9_.\-]{30,}`)
+	reGH      = regexp.MustCompile(`gh[pousr]_[A-Za-z0-9_.\-]{30,}`)
+	reAIza    = regexp.MustCompile(`AIza[0-9A-Za-z\-_]{30,}`)
+	reAKIA    = regexp.MustCompile(`AKIA[0-9A-Z]{16}`)
+	reBasic   = regexp.MustCompile(`(?i)Basic\s+[A-Za-z0-9+/=]{12,}`)
+	reXAPIKey = regexp.MustCompile(`(?i)x-api-key[:=]\s*[^\s,"']+`)
+	reJWT     = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`)
 )
 
 // ScrubSecrets redacts raw credentials from any error snippet before logging.
@@ -53,13 +58,41 @@ func ScrubSecrets(s string) string {
 		return ""
 	}
 	s = reBearer.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = reBasic.ReplaceAllString(s, "Basic [REDACTED]")
+	s = reXAPIKey.ReplaceAllString(s, "x-api-key=[REDACTED]")
 	s = reSK.ReplaceAllString(s, "[REDACTED_KEY]")
 	s = rePTN.ReplaceAllString(s, "[REDACTED_PTN]")
 	s = reGH.ReplaceAllString(s, "[REDACTED_GH]")
+	s = reAIza.ReplaceAllString(s, "[REDACTED_GOOGLE]")
+	s = reAKIA.ReplaceAllString(s, "[REDACTED_AWS]")
+	s = reJWT.ReplaceAllString(s, "[REDACTED_JWT]")
 	if len(s) > 256 {
 		s = s[:256]
 	}
 	return s
+}
+
+// ExtractSafeErrorCode extracts only structured upstream error type/code (never raw
+// error.message, which may echo prompt PII) to preserve verifiable ZDR.
+func ExtractSafeErrorCode(body []byte, status int) string {
+	var env struct {
+		Error struct {
+			Type string `json:"type"`
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &env); err == nil {
+		if env.Error.Type != "" && env.Error.Code != "" {
+			return fmt.Sprintf("http_%d:%s/%s", status, env.Error.Type, env.Error.Code)
+		}
+		if env.Error.Type != "" {
+			return fmt.Sprintf("http_%d:%s", status, env.Error.Type)
+		}
+		if env.Error.Code != "" {
+			return fmt.Sprintf("http_%d:%s", status, env.Error.Code)
+		}
+	}
+	return fmt.Sprintf("http_%d", status)
 }
 
 type Logger struct {
@@ -72,6 +105,8 @@ type Logger struct {
 	wg          sync.WaitGroup
 	webhookWG   sync.WaitGroup
 	closeOnce   sync.Once
+	chMu        sync.RWMutex
+	closed      bool
 
 	mu              sync.Mutex
 	requestsTotal   map[string]int64
@@ -127,19 +162,23 @@ func (l *Logger) Emit(ev Event) {
 	}
 	l.mu.Unlock()
 
-	select {
-	case l.ch <- ev:
-	default:
-		l.dropped.Add(1)
-	}
-
-	if l.webhookURL != "" && (ev.BlockedReason != "" || ev.WouldBlock) {
+	l.chMu.RLock()
+	if !l.closed {
 		select {
-		case l.webhookCh <- ev:
+		case l.ch <- ev:
 		default:
-			// Drop webhook on saturation; never spawn unbounded goroutines.
+			l.dropped.Add(1)
+		}
+
+		if l.webhookURL != "" && (ev.BlockedReason != "" || ev.WouldBlock) {
+			select {
+			case l.webhookCh <- ev:
+			default:
+				// Drop webhook on saturation; never spawn unbounded goroutines.
+			}
 		}
 	}
+	l.chMu.RUnlock()
 }
 
 func (l *Logger) runWriter() {
@@ -189,8 +228,11 @@ func (l *Logger) runWebhookWorker() {
 // Close flushes pending audit records and stops background workers gracefully.
 func (l *Logger) Close() {
 	l.closeOnce.Do(func() {
+		l.chMu.Lock()
+		l.closed = true
 		close(l.ch)
 		close(l.webhookCh)
+		l.chMu.Unlock()
 		l.wg.Wait()
 		l.webhookWG.Wait()
 	})

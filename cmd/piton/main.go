@@ -17,7 +17,7 @@ import (
 	"github.com/gaussian-labs/piton-gateway/internal/proxy"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -77,6 +77,9 @@ func runServe(args []string) {
 			cfg.Server.Listen = *listenFlag
 		}
 		if *modeFlag != "" {
+			if *modeFlag != config.ModeShadow && *modeFlag != config.ModeEnforce {
+				log.Fatalf("invalid --mode %q: must be %q or %q", *modeFlag, config.ModeShadow, config.ModeEnforce)
+			}
 			cfg.Server.Mode = *modeFlag
 			for i := range cfg.VirtualKeys {
 				cfg.VirtualKeys[i].Mode = *modeFlag
@@ -95,7 +98,7 @@ func runServe(args []string) {
 	httpServer := &http.Server{
 		Addr:              cfg.Server.Listen,
 		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 15 * time.Second,
+		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      0, // Disabled for long SSE reasoning streams; bounded per-request by 60m context.
 		IdleTimeout:       120 * time.Second,
 	}

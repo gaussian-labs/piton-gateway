@@ -421,7 +421,117 @@ func TestZDRAnd540CharGitHubTokenScrubbing(t *testing.T) {
 	if strings.Contains(content, ghToken540) || strings.Contains(content, "sk-ant-secret") {
 		t.Fatalf("secret leak: raw 540-char ghs_* or sk-ant-* token found in audit.jsonl: %s", content)
 	}
-	if !strings.Contains(content, "[REDACTED_GH]") {
-		t.Fatalf("expected [REDACTED_GH] in scrubbed audit log, got: %s", content)
+	if !strings.Contains(content, `"error_snippet":"http_400"`) {
+		t.Fatalf("expected structured ZDR error_snippet http_400, got: %s", content)
+	}
+	scrubbed := audit.ScrubSecrets(fmt.Sprintf("leaked %s and sk-ant-secret1234567890abcdef and AIzaSyDummyKey12345678901234567890123", ghToken540))
+	if !strings.Contains(scrubbed, "[REDACTED_GH]") || !strings.Contains(scrubbed, "[REDACTED_GOOGLE]") {
+		t.Fatalf("expected ScrubSecrets to redact ghs_* and AIza*, got: %s", scrubbed)
+	}
+	// Closing auditor and emitting afterwards must never panic.
+	auditor.Emit(audit.Event{Provider: "openai", Status: 200})
+}
+
+func TestV020HardeningMetricsAuthRedirectAliasAndLoopBypassClosure(t *testing.T) {
+	var sawIncludeUsageTrue atomic.Bool
+	var redirectTargetHit atomic.Bool
+
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+
+	openaiMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" || r.Header.Get("X-Piton-Run-Id") != "" {
+			t.Errorf("unexpected leaked internal/cookie header upstream")
+		}
+		b, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(b), `"include_usage":true`) {
+			sawIncludeUsageTrue.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","model":"gpt-4o-mini","usage":{"prompt_tokens":100,"completion_tokens":50}}`))
+	}))
+	defer openaiMock.Close()
+
+	anthropicMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget.URL, http.StatusFound)
+	}))
+	defer anthropicMock.Close()
+
+	cfg, plainKey := testConfig(openaiMock.URL, anthropicMock.URL, config.ModeEnforce, "")
+	auditor := audit.NewLogger("", "")
+	defer auditor.Close()
+	gw := httptest.NewServer(NewServer(cfg, auditor).Handler())
+	defer gw.Close()
+
+	// 1. /metrics requires auth
+	mResp, err := http.Get(gw.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mResp.Body.Close()
+	if mResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated /metrics, got %d", mResp.StatusCode)
+	}
+
+	mAuthReq, _ := http.NewRequest(http.MethodGet, gw.URL+"/metrics", nil)
+	mAuthReq.Header.Set("Authorization", "Bearer "+plainKey)
+	mAuthResp, err := http.DefaultClient.Do(mAuthReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mAuthResp.Body.Close()
+	if mAuthResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authenticated /metrics, got %d", mAuthResp.StatusCode)
+	}
+
+	// 2. CheckRedirect disabled on Anthropic (no x-api-key leak across 302)
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	aReq, _ := http.NewRequest(http.MethodPost, gw.URL+"/anthropic/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4","messages":[{"role":"user","content":"hi"}]}`))
+	aReq.Header.Set("x-api-key", plainKey)
+	aResp, err := noRedirectClient.Do(aReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = aResp.Body.Close()
+	if aResp.StatusCode != http.StatusFound || redirectTargetHit.Load() {
+		t.Fatalf("expected 302 returned without gateway following redirect, got status=%d hit=%v", aResp.StatusCode, redirectTargetHit.Load())
+	}
+
+	// 3. stream_options: {"include_usage": false} forced to true + /v1/chat/completions alias
+	sReq, _ := http.NewRequest(http.MethodPost, gw.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","stream":true,"stream_options":{"include_usage":false},"messages":[{"role":"user","content":"stream"}]}`))
+	sReq.Header.Set("Authorization", "Bearer "+plainKey)
+	sReq.Header.Set("Cookie", "session=secret")
+	sReq.Header.Set("X-Piton-Run-Id", "stream-check")
+	sResp, err := http.DefaultClient.Do(sReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sResp.Body.Close()
+	if !sawIncludeUsageTrue.Load() {
+		t.Fatalf("expected include_usage:false to be overridden to true")
+	}
+
+	// 4. Omitting X-Piton-Run-Id no longer bypasses prompt-retry loop detection
+	for i := 1; i <= 3; i++ {
+		lReq, _ := http.NewRequest(http.MethodPost, gw.URL+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"same prompt loop"}]}`))
+		lReq.Header.Set("Authorization", "Bearer "+plainKey)
+		lResp, err := http.DefaultClient.Do(lReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = lResp.Body.Close()
+		if i < 3 && lResp.StatusCode != http.StatusOK {
+			t.Fatalf("step %d expected 200, got %d", i, lResp.StatusCode)
+		}
+		if i == 3 && lResp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("step 3 expected 429 loop block without X-Piton-Run-Id, got %d", lResp.StatusCode)
+		}
 	}
 }

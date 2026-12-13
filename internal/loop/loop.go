@@ -38,13 +38,17 @@ type runLoopEntry struct {
 	lastSeen     time.Time
 }
 
-type Detector struct {
-	mu      sync.Mutex
-	maxRuns int
-	idleTTL time.Duration
+type keyLoopLRU struct {
 	lruList *list.List
 	runs    map[string]*list.Element
-	nowFunc func() time.Time
+}
+
+type Detector struct {
+	mu            sync.Mutex
+	maxRunsPerKey int
+	idleTTL       time.Duration
+	keyRuns       map[string]*keyLoopLRU
+	nowFunc       func() time.Time
 }
 
 func NewDetector(maxRuns int, idleTTL time.Duration) *Detector {
@@ -55,11 +59,10 @@ func NewDetector(maxRuns int, idleTTL time.Duration) *Detector {
 		idleTTL = time.Hour
 	}
 	return &Detector{
-		maxRuns: maxRuns,
-		idleTTL: idleTTL,
-		lruList: list.New(),
-		runs:    make(map[string]*list.Element),
-		nowFunc: time.Now,
+		maxRunsPerKey: maxRuns,
+		idleTTL:       idleTTL,
+		keyRuns:       make(map[string]*keyLoopLRU),
+		nowFunc:       time.Now,
 	}
 }
 
@@ -71,10 +74,10 @@ type Verdict struct {
 }
 
 // InspectRequest inspects the inbound LLM request's trailing assistant tool-call block
-// synchronously before forwarding upstream.
+// (or trailing user prompt fallback) synchronously before forwarding upstream.
 func (d *Detector) InspectRequest(vk *config.VirtualKeyConfig, provider, runID string, body []byte) Verdict {
 	if runID == "" {
-		return Verdict{State: StateOK}
+		runID = "__default__"
 	}
 
 	fp := ExtractTrailingToolFingerprint(provider, body)
@@ -83,10 +86,17 @@ func (d *Detector) InspectRequest(vk *config.VirtualKeyConfig, provider, runID s
 	defer d.mu.Unlock()
 
 	now := d.nowFunc().UTC()
-	rk := vk.ID + ":" + runID
+	kl, ok := d.keyRuns[vk.ID]
+	if !ok {
+		kl = &keyLoopLRU{
+			lruList: list.New(),
+			runs:    make(map[string]*list.Element),
+		}
+		d.keyRuns[vk.ID] = kl
+	}
 
 	var ent *runLoopEntry
-	if el, ok := d.runs[rk]; ok {
+	if el, ok := kl.runs[runID]; ok {
 		ent = el.Value.(*runLoopEntry)
 		if now.Sub(ent.lastSeen) > d.idleTTL {
 			ent.steps = 0
@@ -95,17 +105,17 @@ func (d *Detector) InspectRequest(vk *config.VirtualKeyConfig, provider, runID s
 			ent.stoppedUntil = time.Time{}
 		}
 		ent.lastSeen = now
-		d.lruList.MoveToFront(el)
+		kl.lruList.MoveToFront(el)
 	} else {
 		ent = &runLoopEntry{
-			runKey:   rk,
+			runKey:   runID,
 			counts:   make(map[string]int),
 			ring:     make([]string, 0, 64),
 			lastSeen: now,
 		}
-		el := d.lruList.PushFront(ent)
-		d.runs[rk] = el
-		d.evictLocked()
+		el := kl.lruList.PushFront(ent)
+		kl.runs[runID] = el
+		d.evictLocked(kl)
 	}
 
 	if !ent.stoppedUntil.IsZero() && now.Before(ent.stoppedUntil) {
@@ -149,15 +159,15 @@ func (d *Detector) InspectRequest(vk *config.VirtualKeyConfig, provider, runID s
 	return Verdict{State: StateOK, Count: cnt, Steps: ent.steps}
 }
 
-func (d *Detector) evictLocked() {
-	for d.lruList.Len() > d.maxRuns {
-		back := d.lruList.Back()
+func (d *Detector) evictLocked(kl *keyLoopLRU) {
+	for kl.lruList.Len() > d.maxRunsPerKey {
+		back := kl.lruList.Back()
 		if back == nil {
 			break
 		}
 		ent := back.Value.(*runLoopEntry)
-		d.lruList.Remove(back)
-		delete(d.runs, ent.runKey)
+		kl.lruList.Remove(back)
+		delete(kl.runs, ent.runKey)
 	}
 }
 
@@ -230,6 +240,18 @@ func ExtractTrailingToolFingerprint(provider string, body []byte) string {
 		sort.Strings(sigParts)
 		sum := sha256.Sum256([]byte(strings.Join(sigParts, "|")))
 		return hex.EncodeToString(sum[:])
+	}
+	// Fallback: hash trailing user prompt if no assistant tool call was found (catches prompt-retry loops).
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		var m genericMsg
+		if err := json.Unmarshal(req.Messages[i], &m); err != nil {
+			continue
+		}
+		if m.Role == "user" && len(m.Content) > 0 {
+			norm := strings.ToLower(strings.TrimSpace(string(m.Content)))
+			sum := sha256.Sum256([]byte("user:" + norm))
+			return hex.EncodeToString(sum[:])
+		}
 	}
 	return ""
 }
