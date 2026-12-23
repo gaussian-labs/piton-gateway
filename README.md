@@ -1,6 +1,6 @@
 # piton-gateway
 
-A 7.6 MB single-binary Go proxy for production AI agents. One external dependency (`gopkg.in/yaml.v3`), zero database in the hot path, zero prompt bodies written to disk.
+A ~8 MB single-binary Go proxy for production AI agents. One external dependency (`gopkg.in/yaml.v3`), zero database in the hot path, zero prompt bodies written to disk.
 
 Point `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` at Piton and it does four things:
 
@@ -14,7 +14,7 @@ Point `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` at Piton and it does four things
 Most teams rip out Python LLM gateways for the same handful of reasons: 100+ MB dependency trees, p99 latency tails under burst, Postgres bottlenecks in the request path, silent prompt-cache breakage from schema translation, or supply-chain scares.
 
 Piton takes the opposite design:
-- **Single compiled Go binary** (`~7.6 MB`), distroless container ready.
+- **Single compiled Go binary** (`~8 MB`), distroless container ready.
 - **Native pass-through only** (`POST /openai/v1/chat/completions`, `POST /v1/chat/completions`, `POST /anthropic/v1/messages`, `POST /v1/messages`, plus authenticated `GET /metrics`). Every other route returns `404` so a compromised agent can't hit `/v1/files` or `/v1/batches`.
 - **Non-blocking bounded SSE streaming.** Flushes upstream chunks directly with `X-Accel-Buffering: no`, strips `Accept-Encoding` on inspected routes so Go handles transport compression cleanly, and drains oversized (`>64 KB`) SSE lines without blocking the client stream.
 - **Shadow mode first.** Run `mode: shadow` to see what Piton *would* block via `X-Piton-Shadow-Would-Block` headers and logs before turning on `mode: enforce`.
@@ -81,8 +81,8 @@ Copy `piton.example.yaml` to `piton.yaml`, paste the `key_sha256`, and run:
 - `GET /metrics` exposes Prometheus counters (`piton_requests_total`, `piton_spend_micro_usd_total`, `piton_blocks_total`, `piton_telemetry_dropped_total`) with bounded low-cardinality labels.
 
 ```bash
-docker build -t piton-gateway:0.1.0 .
-docker run -p 4040:4040 -e OPENAI_API_KEY -e ANTHROPIC_API_KEY piton-gateway:0.1.0
+docker build -t piton-gateway:0.2.0 .
+docker run -p 4040:4040 -e OPENAI_API_KEY -e ANTHROPIC_API_KEY piton-gateway:0.2.0
 ```
 
 ## Running tests
@@ -93,9 +93,9 @@ go test -v -count=1 ./...
 
 The test suite covers secretless header stripping, strict route allowlisting, pass-through fidelity (`store: false`, `prompt_cache_key`, vLLM fields), `>64 KB` oversized SSE frames, `shadow` vs `enforce` doom-loop blocking, mid-stream abort billing, and ZDR / 540-char `ghs_*` log scrubbing.
 
-## Roadmap (`v0.2`)
+## Roadmap (`v0.3`)
 
-Intentionally left out of `v0.1` to keep the hot path small:
+Intentionally left out of `v0.2` to keep the hot path small:
 - Remote Streamable HTTP MCP proxy (2026-07-28 spec: SHA-256 `tools/list` manifest pinning + mutating `Idempotency-Key` dedupe)
 - Redis state backend for multi-replica HA
 - Ed25519 signed run receipts and hash-chained audit logs
