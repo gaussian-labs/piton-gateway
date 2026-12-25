@@ -1,4 +1,4 @@
-# Piton v0.1 — Runtime AI FinOps, Doom-Loop Circuit Breaker & Secretless Gateway
+# Piton Gateway v0.2.0 — Runtime AI FinOps, Doom-Loop Circuit Breaker & Secretless Gateway
 # Generate a virtual key + SHA-256 hash with: piton keygen
 
 server:
