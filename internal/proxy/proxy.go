@@ -210,7 +210,24 @@ func (s *Server) handleLLM(w http.ResponseWriter, r *http.Request, provider stri
 	if estInputTokens < 1 && approxInputBytes > 0 {
 		estInputTokens = 1
 	}
-	estCostMicro := budget.CalculateCostMicroUSD(s.cfg.ResolveModelPrice(reqModel), budget.Usage{InputTokens: estInputTokens})
+	var estOutputTokens int64 = 256
+	if len(inspectBytes) > 0 {
+		var tmp struct {
+			MaxCompletionTokens int64 `json:"max_completion_tokens"`
+			MaxTokens           int64 `json:"max_tokens"`
+		}
+		if json.Unmarshal(inspectBytes, &tmp) == nil {
+			if tmp.MaxCompletionTokens > 0 {
+				estOutputTokens = tmp.MaxCompletionTokens
+			} else if tmp.MaxTokens > 0 {
+				estOutputTokens = tmp.MaxTokens
+			}
+		}
+	}
+	estCostMicro := budget.CalculateCostMicroUSD(
+		s.cfg.ResolveModelPrice(reqModel),
+		budget.Usage{InputTokens: estInputTokens, OutputTokens: estOutputTokens},
+	)
 	budgetRes, settleBudget := s.budgets.Reserve(vk, runID, estCostMicro)
 	var settled bool
 	defer func() {
