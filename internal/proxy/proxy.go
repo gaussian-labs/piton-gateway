@@ -217,9 +217,9 @@ func (s *Server) handleLLM(w http.ResponseWriter, r *http.Request, provider stri
 			MaxTokens           int64 `json:"max_tokens"`
 		}
 		if json.Unmarshal(inspectBytes, &tmp) == nil {
-			if tmp.MaxCompletionTokens > 0 {
+			if tmp.MaxCompletionTokens > estOutputTokens {
 				estOutputTokens = tmp.MaxCompletionTokens
-			} else if tmp.MaxTokens > 0 {
+			} else if tmp.MaxTokens > estOutputTokens {
 				estOutputTokens = tmp.MaxTokens
 			}
 		}
